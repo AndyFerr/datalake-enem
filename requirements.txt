@@ -1,0 +1,5 @@
+requests==2.34.2
+boto3==1.45.5
+duckdb==2.0.1
+polars==2.2.0
+pyarrow==26.0.1
