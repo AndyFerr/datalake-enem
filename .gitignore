@@ -1,0 +1,23 @@
+# ambiente Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# dados — o lake é reconstruível a partir do código
+tmp/
+*.zip
+*.csv
+*.parquet
+
+# metadados de execução (a tabela de controle é estado, não código)
+metadados/
+*.duckdb
+*.duckdb.wal
+
+# credenciais
+.env
+
+# sistema e editor
+.DS_Store
+Thumbs.db
+.vscode/
