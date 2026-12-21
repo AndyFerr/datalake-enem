@@ -4,8 +4,7 @@ Data lake minimalista construído para o projeto final do Grupo de Estudos de Da
 Lakes. Ingere os microdados do ENEM publicados pelo INEP, organiza os dados em
 camadas (medallion) e responde perguntas por SQL sobre a camada pronta.
 
-**Estado atual:** camada de ingestão (raw) concluída. Bronze, silver e gold em
-desenvolvimento.
+**Estado atual:** raw, bronze e silver concluídos; gold em desenvolvimento.
 
 ---
 
@@ -13,8 +12,8 @@ desenvolvimento.
 
 [Microdados do ENEM — INEP](https://www.gov.br/inep/pt-br/acesso-a-informacao/dados-abertos/microdados/enem)
 
-Um pacote `.zip` por edição, contendo o CSV com uma linha por participante e o
-dicionário de dados oficial. Começamos pela edição de **2024**; o script aceita
+Um pacote `.zip` por edição, contendo os CSVs de microdados e o dicionário de
+dados oficial. Começamos pela edição de **2024**; o script aceita
 qualquer edição via `--edicao`.
 
 Observações sobre o arquivo, confirmadas na primeira leitura:
@@ -22,6 +21,9 @@ Observações sobre o arquivo, confirmadas na primeira leitura:
 - separador: `;`
 - encoding: `latin-1` (ISO-8859-1), **não** UTF-8
 - o dicionário de dados vem dentro do próprio zip, na pasta `DICIONÁRIO/`
+- em 2024 os dados vêm em três CSVs na pasta `DADOS/`: `PARTICIPANTES_2024.csv`
+  (perfil e questionário), `RESULTADOS_2024.csv` (notas) e
+  `ITENS_PROVA_2024.csv` (itens de cada prova)
 
 ## Perguntas que queremos responder
 
@@ -40,7 +42,7 @@ Seguimos a arquitetura **medallion**, com uma zona a mais antes do bronze:
 | Camada | Conteúdo | Formato |
 |---|---|---|
 | `raw` | o `.zip` exatamente como veio do INEP, nunca alterado | original |
-| `bronze` | o CSV convertido, sem tratamento, com colunas de rastreabilidade | Parquet |
+| `bronze` | cada CSV convertido, sem tratamento, com colunas de rastreabilidade | Parquet |
 | `silver` | tipos corretos, nomes padronizados, sem duplicatas | Parquet |
 | `gold` | tabelas desenhadas para responder às perguntas | Parquet |
 
@@ -86,7 +88,7 @@ envio ao lake pela API S3.
 
 ### Pré-requisitos
 
-- Docker e Docker Compose
+- Docker e Docker Compose (no Windows, o Docker Desktop já traz os dois)
 - Python 3.11 ou superior
 
 ### 1. Subir o armazenamento
@@ -103,9 +105,12 @@ A API S3 fica na porta 9000.
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Linux, macOS e WSL
 pip install -r requirements.txt
 ```
+
+No Windows, ative com `.venv\Scripts\Activate.ps1` (PowerShell) ou
+`source .venv/Scripts/activate` (Git Bash).
 
 ### 3. Inspecionar o pacote antes de ingerir
 
@@ -114,7 +119,7 @@ python3 ingestion/ingest_enem.py --edicao 2024 --inspect
 ```
 
 Baixa o zip e lista o conteúdo sem extrair nem enviar nada. Serve para conferir
-o nome do CSV, o separador e o encoding antes de construir o bronze.
+o nome dos CSVs, o separador e o encoding antes de construir o bronze.
 
 ### 4. Executar a carga
 
@@ -128,14 +133,68 @@ Rode sempre a partir da raiz do repositório: os caminhos padrão
 O script cria o bucket, envia o arquivo original e registra a carga. Nada
 precisa ser criado à mão — nem bucket, nem pasta, nem tabela.
 
-### 5. Conferir o que foi registrado
+### 5. Gerar o bronze
 
 ```bash
-python3 -c "import duckdb; duckdb.connect('metadados/controle.duckdb').sql('SELECT id_carga, edicao, camada, status, bytes, dt_inicio FROM controle_cargas ORDER BY id_carga').show()"
+python3 transformations/bronze.py --edicao 2024
+```
+
+Lê o zip da última carga raw bem-sucedida da edição, converte cada CSV da
+pasta `DADOS/` para Parquet (tudo como texto, sem tratamento) e grava no bucket
+`bronze`, uma partição por arquivo: `enem/edicao=2024/tabela=participantes/`,
+`tabela=resultados/` e `tabela=itens_prova/`. Cada CSV vira uma linha na tabela
+de controle, com a contagem de linhas. Se aquele CSV daquele zip (pelo hash) já
+virou bronze, o script responde "nada a fazer". Use `--force` para refazer: a
+partição anterior é apagada e as cargas bronze antigas ficam marcadas como
+`SUBSTITUIDA`.
+
+A partir de 2024 o INEP publica participantes (perfil e questionário) e
+resultados (notas) em arquivos separados, sem chave em comum (LGPD): só dá para
+cruzar os dois agregando, por exemplo por município de prova.
+
+### 6. Gerar a silver
+
+```bash
+python3 transformations/silver.py --edicao 2024
+```
+
+Lê o bronze direto do RustFS com o DuckDB e grava no bucket `silver`
+(`enem/edicao=2024/tabela=<tabela>/`), aplicando o esquema de
+`transformations/silver_schema.py`: nomes em snake_case minúsculo (mantendo os
+prefixos do INEP, como `nu_nota_mt`), notas `DOUBLE`, códigos de município
+`INTEGER`, `tp_*` `SMALLINT`, `in_*` `BOOLEAN` e o resto texto. String vazia
+vira `NULL`; valores que não convertem são contados e vão para a `mensagem` da
+carga. Duplicatas pela chave de cada tabela são removidas e contadas.
+Participantes e resultados ficam particionados por `sg_uf_prova`.
+
+Como o bronze, é idempotente (se aquela carga bronze já virou silver, responde
+"nada a fazer") e aceita `--force`. `--tabela resultados` processa só uma
+tabela.
+
+Para consultar a silver no DuckDB, configure o acesso ao RustFS e leia com
+`hive_partitioning = true` (é o que traz a coluna `sg_uf_prova` de volta):
+
+```sql
+INSTALL httpfs; LOAD httpfs;
+CREATE SECRET lake (TYPE s3, KEY_ID 'rustfsadmin', SECRET 'rustfssecret123456',
+                    ENDPOINT 'localhost:9000', URL_STYLE 'path', USE_SSL false);
+
+SELECT sg_uf_prova, round(avg(nu_nota_mt), 1) AS media_mt
+FROM read_parquet('s3://silver/enem/edicao=2024/tabela=resultados/**/*.parquet',
+                  hive_partitioning = true)
+GROUP BY 1
+ORDER BY 2 DESC;
+```
+
+### 7. Conferir o que foi registrado
+
+```bash
+python3 -c "import duckdb; duckdb.connect('metadados/controle.duckdb').sql('SELECT id_carga, edicao, camada, arquivo, status, linhas, dt_inicio FROM controle_cargas ORDER BY id_carga').show()"
 ```
 
 Rodar o passo 4 duas vezes seguidas deve registrar `DUPLICADA` na segunda: a
-ingestão é idempotente, comparando o SHA-256 do arquivo.
+ingestão é idempotente, comparando o SHA-256 do arquivo. Rodar de novo os passos
+5 e 6 sem `--force` responde "nada a fazer" e não grava nada.
 
 ---
 
@@ -193,7 +252,19 @@ curl -4 -L -C - --retry 10 --retry-all-errors \
 ### Registro das cargas
 
 Toda execução grava uma linha em `controle_cargas`, no DuckDB
-(`metadados/controle.duckdb`):
+(`metadados/controle.duckdb`).
+
+O `controle.duckdb` **não é versionado**: é estado de execução, binário, e
+muda a cada carga. Cada integrante gera o seu ao rodar o lake, e o git não
+conseguiria juntar versões diferentes. Para a apresentação, guardamos um
+retrato exportado em `docs/controle_cargas.csv` (todas as colunas, ordenado
+por `id_carga`). Para regenerá-lo depois de novas cargas:
+
+```bash
+python3 -c "import duckdb; duckdb.connect('metadados/controle.duckdb', read_only=True).execute(\"COPY (SELECT * FROM controle_cargas ORDER BY id_carga) TO 'docs/controle_cargas.csv' (HEADER, DELIMITER ',')\")"
+```
+
+Colunas da tabela:
 
 | Coluna | Descrição |
 |---|---|
@@ -201,15 +272,15 @@ Toda execução grava uma linha em `controle_cargas`, no DuckDB
 | `fonte` | origem do dado |
 | `edicao` | ano da edição do ENEM |
 | `camada` | `raw`, `bronze`, `silver` ou `gold` |
-| `url_origem` | endereço exato de onde o arquivo foi baixado |
-| `arquivo` | nome do arquivo na fonte |
+| `url_origem` | de onde veio o dado: a URL do INEP no raw, o objeto da camada anterior no bronze e na silver |
+| `arquivo` | nome do arquivo na fonte (o zip no raw, o CSV no bronze e na silver) |
 | `objeto_destino` | caminho do objeto no lake (`s3://...`) |
-| `hash_sha256` | impressão digital do arquivo, usada para idempotência |
+| `hash_sha256` | impressão digital do zip de origem, usada para idempotência |
 | `bytes` | tamanho do arquivo |
-| `linhas` | número de linhas; `NULL` no raw, preenchido no bronze |
+| `linhas` | número de linhas; `NULL` no raw, preenchido no bronze e na silver |
 | `dt_inicio` / `dt_fim` | início e fim da carga |
-| `status` | `EM_ANDAMENTO`, `SUCESSO`, `ERRO` ou `DUPLICADA` |
-| `mensagem` | detalhe do erro ou da duplicidade |
+| `status` | `EM_ANDAMENTO`, `SUCESSO`, `ERRO`, `DUPLICADA` ou `SUBSTITUIDA` |
+| `mensagem` | detalhe do erro ou da duplicidade; na silver, a carga bronze de origem, as duplicatas removidas e as falhas de conversão |
 
 A linha é aberta como `EM_ANDAMENTO` **antes** do trabalho começar e fechada no
 fim. Uma carga interrompida deixa a linha aberta, denunciando a falha — se só
@@ -218,11 +289,19 @@ gravássemos no sucesso, execuções quebradas seriam invisíveis.
 No `raw`, `linhas` fica `NULL` de propósito: contar exigiria descompactar o
 arquivo, o que contraria "primeiro guarda como veio".
 
+`SUBSTITUIDA` aparece nas camadas derivadas (bronze e silver): quando uma carga
+é refeita com `--force`, os arquivos da carga anterior são apagados e a linha
+antiga passa de `SUCESSO` para `SUBSTITUIDA`, com o número da carga nova na
+`mensagem`. Assim a tabela nunca aponta como válido um objeto que não existe
+mais.
+
 ### Metadados no próprio objeto
 
-Cada objeto enviado leva anexados `fonte`, `edicao`, `url-origem`, `sha256` e
-`id-carga`. Assim a procedência viaja junto com o dado, independente da tabela
-de controle.
+Cada objeto do raw leva anexados `fonte`, `edicao`, `url-origem`, `sha256` e
+`id-carga`; cada Parquet do bronze leva `id-carga`, `origem`, `arquivo-origem` e
+`sha256-origem`. Assim a procedência viaja junto com o dado, independente da
+tabela de controle. Na silver, a procedência fica nas próprias linhas
+(`_id_carga_bronze`, `_id_carga`, `_dt_carga`).
 
 ### Dicionário de dados
 
@@ -238,35 +317,44 @@ datalake-enem/
 ├── requirements.txt
 ├── ingestion/
 │   └── ingest_enem.py       # download + envio ao raw + registro da carga
-├── transformacoes/          # bronze, silver, gold (em desenvolvimento)
+├── transformations/
+│   ├── bronze.py            # raw -> bronze (CSV -> Parquet) + registro da carga
+│   ├── silver.py            # bronze -> silver (tipos, nomes, deduplicação)
+│   └── silver_schema.py     # mapeamento coluna original -> nome -> tipo
 ├── metadados/
 │   └── controle.duckdb      # tabela de controle (não versionado)
-├── consultas/               # SQL que responde às perguntas
+├── consultas/               # SQL que responde às perguntas (a criar)
 ├── docs/
-│   └── diagrama.png         # diagrama do data lake
+│   ├── controle_cargas.csv  # retrato exportado da tabela de controle
+│   └── diagrama.png         # diagrama do data lake (a criar)
 ├── tmp/                     # downloads (não versionado)
-└── README.md
+└── readme.md
 ```
 
 Não versionamos `tmp/`, `metadados/` nem os dados: o lake inteiro é
-reconstruível a partir do código.
+reconstruível a partir do código. A única exceção ao `*.csv` do `.gitignore` é
+`docs/controle_cargas.csv`.
 
 ## Variáveis de ambiente
 
-Os valores padrão do script já batem com o `docker-compose.yml`. Só exporte se
-tiver mudado algo:
+Os valores padrão dos scripts (ingestão, bronze e silver) já batem com o
+`docker-compose.yml`. Só exporte se tiver mudado algo:
 
 ```bash
 export S3_ENDPOINT=http://localhost:9000
 export S3_ACCESS_KEY=rustfsadmin
 export S3_SECRET_KEY=rustfssecret123456
+export S3_REGION=us-east-1
 ```
+
+No PowerShell: `$env:S3_ENDPOINT = "http://localhost:9000"` (e assim por diante).
 
 ## O que falta
 
 - [ ] Definir as três perguntas
-- [ ] Transformação bronze (CSV → Parquet, com colunas de rastreabilidade)
-- [ ] Transformação silver (tipos, nomes, deduplicação)
+- [x] Transformação bronze (CSV → Parquet, com colunas de rastreabilidade)
+- [x] Bronze também dos arquivos de participantes e itens da prova
+- [x] Transformação silver (tipos, nomes, deduplicação)
 - [ ] Transformação gold (tabelas que respondem às perguntas)
 - [ ] Consultas SQL
 - [ ] Diagrama do data lake
