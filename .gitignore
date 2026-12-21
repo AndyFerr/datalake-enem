@@ -7,6 +7,7 @@ __pycache__/
 tmp/
 *.zip
 *.csv
+!docs/controle_cargas.csv
 *.parquet
 
 # metadados de execução (a tabela de controle é estado, não código)
