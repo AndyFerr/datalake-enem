@@ -4,15 +4,20 @@ Transformação raw -> bronze dos microdados do ENEM.
 
 O bronze é a primeira representação TABULAR do dado. Ele não trata nada:
 
-  - lê o CSV de dentro do zip que está na camada raw
+  - lê cada CSV de dados (pasta DADOS/) de dentro do zip que está na camada raw
   - mantém todas as colunas, todas as linhas e tudo como texto
   - acrescenta apenas colunas de rastreabilidade
-  - grava em Parquet, em lotes, na camada bronze
-  - registra a carga na tabela de controle, agora com a contagem de linhas
+  - grava em Parquet, em lotes, na camada bronze, uma partição por CSV:
+      bronze/enem/edicao=<ano>/tabela=<nome do csv sem o ano>/
+  - registra uma carga por CSV na tabela de controle, com a contagem de linhas
+
+A partir de 2024 o INEP separa os microdados em dois arquivos sem chave de
+ligação (LGPD): PARTICIPANTES_<ano>.csv e RESULTADOS_<ano>.csv. Por isso o
+bronze processa todos os CSVs de dados, e não só o maior.
 
 Uso:
-    python transformacoes/bronze.py --edicao 2024
-    python transformacoes/bronze.py --edicao 2024 --force
+    python transformations/bronze.py --edicao 2024
+    python transformations/bronze.py --edicao 2024 --force
 
 Variáveis de ambiente: as mesmas do ingest_enem.py.
 """
@@ -23,6 +28,7 @@ import argparse
 import codecs
 import hashlib
 import os
+import re
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -87,37 +93,59 @@ def ultima_carga_raw(con, edicao: str):
     ).fetchone()
 
 
-def bronze_ja_feito(con, hash_origem: str) -> str | None:
+def bronze_ja_feito(con, hash_origem: str, nome_csv: str) -> str | None:
+    """Este CSV, deste zip (pelo hash), já virou bronze?"""
     row = con.execute(
         """
         SELECT objeto_destino
         FROM controle_cargas
-        WHERE camada = 'bronze' AND status = 'SUCESSO' AND hash_sha256 = ?
+        WHERE camada = 'bronze' AND status = 'SUCESSO'
+          AND hash_sha256 = ? AND arquivo = ?
         LIMIT 1
         """,
-        [hash_origem],
+        [hash_origem, nome_csv],
     ).fetchone()
     return row[0] if row else None
 
 
-def marcar_substituidas(con, edicao: str, id_atual: int) -> int:
+def marcar_substituidas(con, edicao: str, nome_csv: str, id_atual: int) -> int:
     """
-    Quando reescrevemos a partição, as cargas bronze anteriores da mesma edição
-    deixam de corresponder a arquivos existentes. Marcar evita que a tabela de
-    controle aponte para objetos que já foram apagados.
+    Quando reescrevemos a partição de uma tabela, as cargas bronze anteriores
+    daquele mesmo CSV deixam de corresponder a arquivos existentes. Marcar evita
+    que a tabela de controle aponte para objetos que já foram apagados.
     """
-    return con.execute(
+    return len(con.execute(
         """
         UPDATE controle_cargas
         SET status = 'SUBSTITUIDA',
             mensagem = concat(coalesce(mensagem, ''), ' | substituída pela carga ',
                               CAST(? AS VARCHAR))
         WHERE camada = 'bronze' AND status = 'SUCESSO'
-          AND edicao = ? AND id_carga <> ?
+          AND edicao = ? AND arquivo = ? AND id_carga <> ?
         RETURNING id_carga
         """,
-        [id_atual, edicao, id_atual],
-    ).fetchall().__len__()
+        [id_atual, edicao, nome_csv, id_atual],
+    ).fetchall())
+
+
+def marcar_legado_substituido(con, edicao: str, ids_novos: list[int]) -> int:
+    """
+    Cargas bronze de antes da separação por tabela registravam o nome do zip em
+    'arquivo' e gravavam direto em edicao=<ano>/, sem 'tabela='. Quando esses
+    objetos são apagados, as linhas correspondentes viram SUBSTITUIDA.
+    """
+    return len(con.execute(
+        """
+        UPDATE controle_cargas
+        SET status = 'SUBSTITUIDA',
+            mensagem = concat(coalesce(mensagem, ''), ' | substituída pelas cargas ',
+                              ?)
+        WHERE camada = 'bronze' AND status = 'SUCESSO'
+          AND edicao = ? AND lower(arquivo) NOT LIKE '%.csv'
+        RETURNING id_carga
+        """,
+        [", ".join(map(str, ids_novos)), edicao],
+    ).fetchall())
 
 
 def abrir_carga(con, edicao: str, origem: str, arquivo: str, hash_origem: str) -> int:
@@ -168,13 +196,19 @@ def garantir_bucket(s3, bucket: str) -> None:
         print(f"  bucket '{bucket}' criado")
 
 
-def limpar_prefixo(s3, bucket: str, prefixo: str) -> int:
-    """Apaga o conteúdo anterior da partição. O bronze é derivado: regravar é seguro."""
+def limpar_prefixo(s3, bucket: str, prefixo: str, so_legado: bool = False) -> int:
+    """
+    Apaga o conteúdo anterior da partição. O bronze é derivado: regravar é seguro.
+    Com so_legado=True apaga apenas os objetos gravados direto no prefixo da
+    edição, fora de qualquer 'tabela=' (layout antigo, de um CSV só).
+    """
     apagados = 0
     paginas = s3.get_paginator("list_objects_v2").paginate(
         Bucket=bucket, Prefix=prefixo)
     for pagina in paginas:
-        objetos = [{"Key": o["Key"]} for o in pagina.get("Contents", [])]
+        objetos = [{"Key": o["Key"]} for o in pagina.get("Contents", [])
+                   if not so_legado
+                   or not o["Key"][len(prefixo):].startswith("tabela=")]
         if objetos:
             s3.delete_objects(Bucket=bucket, Delete={"Objects": objetos})
             apagados += len(objetos)
@@ -216,16 +250,42 @@ def garantir_local(s3, objeto: str, hash_esperado: str, tmp: Path) -> Path:
 # --------------------------------------------------------------------------
 # leitura do CSV dentro do zip
 # --------------------------------------------------------------------------
-def achar_csv(caminho_zip: Path) -> str:
-    """O maior .csv do pacote é o de microdados."""
+def nome_tabela(nome_csv: str, edicao: str) -> str:
+    """'DADOS/PARTICIPANTES_2024.csv' -> 'participantes'."""
+    base = Path(nome_csv).stem.lower()
+    base = re.sub(rf"[_-]?{re.escape(edicao)}$", "", base)
+    return re.sub(r"[^a-z0-9_]+", "_", base).strip("_")
+
+
+def achar_csvs(caminho_zip: Path, edicao: str) -> list[tuple[str, str]]:
+    """
+    Os CSVs de dados do pacote: os que estão dentro de uma pasta DADOS/,
+    ignorando dicionário e leia-me. Devolve [(caminho no zip, tabela), ...].
+    """
+    def eh_dado(nome: str) -> bool:
+        partes = [p.lower() for p in nome.split("/")]
+        arquivo = partes[-1]
+        return (arquivo.endswith(".csv")
+                and "dados" in partes[:-1]
+                and "dicion" not in arquivo
+                and "leia" not in arquivo)
+
     with zipfile.ZipFile(caminho_zip) as z:
-        csvs = [i for i in z.infolist()
-                if i.filename.lower().endswith(".csv") and not i.is_dir()]
+        csvs = [i for i in z.infolist() if not i.is_dir() and eh_dado(i.filename)]
     if not csvs:
-        raise FileNotFoundError("nenhum .csv dentro do zip")
-    maior = max(csvs, key=lambda i: i.file_size)
-    print(f"  csv: {maior.filename} ({maior.file_size/1e6:,.1f} MB descompactado)")
-    return maior.filename
+        raise FileNotFoundError("nenhum .csv de dados (pasta DADOS/) dentro do zip")
+
+    saida = []
+    for info in sorted(csvs, key=lambda i: i.filename):
+        tabela = nome_tabela(info.filename, edicao)
+        print(f"  csv: {info.filename} -> tabela={tabela} "
+              f"({info.file_size/1e6:,.1f} MB descompactado)")
+        saida.append((info.filename, tabela))
+
+    tabelas = [t for _, t in saida]
+    if len(set(tabelas)) != len(tabelas):
+        raise ValueError(f"dois CSVs dariam a mesma tabela: {tabelas}")
+    return saida
 
 
 def ler_cabecalho(caminho_zip: Path, nome_csv: str) -> list[str]:
@@ -258,62 +318,30 @@ def abrir_leitor(caminho_zip: Path, nome_csv: str, colunas: list[str], bloco: in
 
 
 # --------------------------------------------------------------------------
-def main() -> int:
-    p = argparse.ArgumentParser(description="Transformação raw -> bronze.")
-    p.add_argument("--edicao", required=True)
-    p.add_argument("--bucket-bronze", default="bronze")
-    p.add_argument("--db", default="metadados/controle.duckdb")
-    p.add_argument("--tmp", default="tmp")
-    p.add_argument("--linhas-por-arquivo", type=int, default=1_000_000,
-                   help="quantas linhas por arquivo Parquet (default: 1 milhão)")
-    p.add_argument("--bloco-mb", type=int, default=64,
-                   help="tamanho do lote de leitura do CSV, em MB")
-    p.add_argument("--force", action="store_true",
-                   help="refaz mesmo se este raw já tiver sido transformado")
-    args = p.parse_args()
-
-    tmp = Path(args.tmp)
-    con = conectar_controle(Path(args.db))
-
-    raw = ultima_carga_raw(con, args.edicao)
-    if raw is None:
-        print(f"nenhuma carga raw bem-sucedida para a edição {args.edicao}.",
-              file=sys.stderr)
-        print(f"rode antes: python ingestion/ingest_enem.py --edicao {args.edicao}",
-              file=sys.stderr)
-        return 1
-
-    id_raw, objeto_raw, hash_raw, arquivo = raw
-    print(f"origem: carga {id_raw} -> {objeto_raw}")
-
-    anterior = bronze_ja_feito(con, hash_raw)
-    if anterior and not args.force:
-        print(f"este arquivo já virou bronze em {anterior}; nada a fazer")
-        print("use --force para refazer")
-        return 0
-
+def processar_csv(con, s3, args, local: Path, nome_csv: str, tabela: str,
+                  objeto_raw: str, hash_raw: str) -> int | None:
+    """
+    Converte um CSV do zip em uma partição do bronze e registra a carga.
+    Devolve o id_carga se deu certo, None se falhou (a falha fica registrada).
+    """
+    arquivo = Path(nome_csv).name
+    prefixo = f"enem/edicao={args.edicao}/tabela={tabela}/"
     id_carga = abrir_carga(con, args.edicao, objeto_raw, arquivo, hash_raw)
-    prefixo = f"enem/edicao={args.edicao}/"
-    print(f"[carga {id_carga}] bronze -> s3://{args.bucket_bronze}/{prefixo}")
+    print(f"\n[carga {id_carga}] {arquivo} -> s3://{args.bucket_bronze}/{prefixo}")
 
     escritor = None
     parte_local = None
     try:
-        s3 = cliente_s3()
-        garantir_bucket(s3, args.bucket_bronze)
-
-        local = garantir_local(s3, objeto_raw, hash_raw, tmp)
-        nome_csv = achar_csv(local)
         colunas = ler_cabecalho(local, nome_csv)
 
         apagados = limpar_prefixo(s3, args.bucket_bronze, prefixo)
-        if apagados:
-            substituidas = marcar_substituidas(con, args.edicao, id_carga)
+        substituidas = marcar_substituidas(con, args.edicao, arquivo, id_carga)
+        if apagados or substituidas:
             print(f"  {apagados} objetos anteriores removidos da partição"
                   f" ({substituidas} cargas marcadas como SUBSTITUIDA)")
 
         dt_carga = datetime.now(timezone.utc)
-        saida = tmp / "bronze_parts"
+        saida = Path(args.tmp) / "bronze_parts"
         saida.mkdir(parents=True, exist_ok=True)
 
         total_linhas = 0
@@ -332,6 +360,7 @@ def main() -> int:
                            ExtraArgs={"Metadata": {
                                "id-carga": str(id_carga),
                                "origem": objeto_raw,
+                               "arquivo-origem": arquivo,
                                "sha256-origem": hash_raw,
                            }})
             enviados.append(chave)
@@ -377,24 +406,99 @@ def main() -> int:
         fechar_carga(con, id_carga, "SUCESSO",
                      objeto_destino=destino, linhas=total_linhas,
                      mensagem=f"{len(enviados)} arquivos parquet")
-        print(f"\nbronze pronto: {total_linhas:,} linhas em "
+        print(f"  {tabela}: {total_linhas:,} linhas em "
               f"{len(enviados)} arquivos em {destino}")
-        return 0
+        return id_carga
 
     except (ClientError, BotoCoreError) as exc:
         fechar_carga(con, id_carga, "ERRO", mensagem=f"{type(exc).__name__}: {exc}")
         print(f"\n  FALHOU ao falar com o armazenamento: {exc}", file=sys.stderr)
         print("  o RustFS está no ar? confira com: docker compose ps", file=sys.stderr)
-        return 1
+        return None
 
     except Exception as exc:  # noqa: BLE001
         fechar_carga(con, id_carga, "ERRO", mensagem=f"{type(exc).__name__}: {exc}")
         print(f"\n  FALHOU: {exc}", file=sys.stderr)
-        return 1
+        return None
 
     finally:
         if escritor is not None:
             escritor.close()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Transformação raw -> bronze.")
+    p.add_argument("--edicao", required=True)
+    p.add_argument("--bucket-bronze", default="bronze")
+    p.add_argument("--db", default="metadados/controle.duckdb")
+    p.add_argument("--tmp", default="tmp")
+    p.add_argument("--linhas-por-arquivo", type=int, default=1_000_000,
+                   help="quantas linhas por arquivo Parquet (default: 1 milhão)")
+    p.add_argument("--bloco-mb", type=int, default=64,
+                   help="tamanho do lote de leitura do CSV, em MB")
+    p.add_argument("--force", action="store_true",
+                   help="refaz mesmo se este raw já tiver sido transformado")
+    args = p.parse_args()
+
+    con = conectar_controle(Path(args.db))
+    try:
+        raw = ultima_carga_raw(con, args.edicao)
+        if raw is None:
+            print(f"nenhuma carga raw bem-sucedida para a edição {args.edicao}.",
+                  file=sys.stderr)
+            print(f"rode antes: python ingestion/ingest_enem.py --edicao {args.edicao}",
+                  file=sys.stderr)
+            return 1
+
+        id_raw, objeto_raw, hash_raw, _ = raw
+        print(f"origem: carga {id_raw} -> {objeto_raw}")
+
+        try:
+            s3 = cliente_s3()
+            garantir_bucket(s3, args.bucket_bronze)
+            local = garantir_local(s3, objeto_raw, hash_raw, Path(args.tmp))
+            csvs = achar_csvs(local, args.edicao)
+        except (ClientError, BotoCoreError) as exc:
+            print(f"  FALHOU ao falar com o armazenamento: {exc}", file=sys.stderr)
+            print("  o RustFS está no ar? confira com: docker compose ps",
+                  file=sys.stderr)
+            return 1
+
+        pendentes = []
+        for nome_csv, tabela in csvs:
+            anterior = bronze_ja_feito(con, hash_raw, Path(nome_csv).name)
+            if anterior and not args.force:
+                print(f"  {tabela}: já virou bronze em {anterior}; nada a fazer")
+            else:
+                pendentes.append((nome_csv, tabela))
+
+        if not pendentes:
+            print("nada a fazer; use --force para refazer")
+            return 0
+
+        # layout antigo (um CSV só, sem 'tabela='): sai do caminho antes de gravar
+        legado = limpar_prefixo(s3, args.bucket_bronze,
+                                f"enem/edicao={args.edicao}/", so_legado=True)
+
+        ok, falhas = [], []
+        for nome_csv, tabela in pendentes:
+            id_carga = processar_csv(con, s3, args, local, nome_csv, tabela,
+                                     objeto_raw, hash_raw)
+            (ok if id_carga else falhas).append(id_carga or tabela)
+
+        # se apagamos o layout antigo, a carga antiga deixa de valer mesmo que
+        # alguma tabela nova tenha falhado
+        n_legado = (marcar_legado_substituido(con, args.edicao, ok)
+                    if ok or legado else 0)
+        if legado or n_legado:
+            print(f"\nlayout antigo: {legado} objetos removidos, "
+                  f"{n_legado} cargas marcadas como SUBSTITUIDA")
+
+        print(f"\nbronze: {len(ok)} tabelas geradas (cargas {ok})"
+              + (f", {len(falhas)} com ERRO: {falhas}" if falhas else ""))
+        return 1 if falhas else 0
+
+    finally:
         con.close()
 
 
