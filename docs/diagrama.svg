@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 720" width="1500" height="720" font-family="Segoe UI, Arial, sans-serif" fill="#1f2937">
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#374151"/></marker>
+<marker id="b" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#7c3aed"/></marker></defs>
+<rect width="1500" height="720" fill="#fff"/>
+<text x="40" y="50" font-size="28" font-weight="600">Data lake dos microdados do ENEM</text>
+<rect x="265" y="100" width="930" height="300" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6 5"/>
+<text x="285" y="130" font-size="17" fill="#475569">RustFS (compatível com S3, no Docker), um bucket por camada</text>
+<g stroke-width="2">
+<rect x="40" y="190" width="160" height="150" rx="8" fill="#e2e8f0" stroke="#64748b"/>
+<rect x="290" y="190" width="170" height="150" rx="8" fill="#e5e7eb" stroke="#6b7280"/>
+<rect x="525" y="190" width="170" height="150" rx="8" fill="#f3d9c0" stroke="#b45309"/>
+<rect x="760" y="190" width="170" height="150" rx="8" fill="#e4e9ef" stroke="#7b8794"/>
+<rect x="995" y="190" width="180" height="150" rx="8" fill="#fdeeb3" stroke="#b7950b"/>
+<rect x="1290" y="190" width="170" height="150" rx="8" fill="#dbeafe" stroke="#2563eb"/></g>
+<g font-size="21" font-weight="600" text-anchor="middle"><text x="120" y="225">INEP</text><text x="375" y="225">raw</text><text x="610" y="225">bronze</text><text x="845" y="225">silver</text><text x="1085" y="225">gold</text><text x="1375" y="225">Consultas</text></g>
+<g font-size="15" text-anchor="middle">
+<text x="120" y="258">microdados</text><text x="120" y="280">um .zip por ano</text>
+<text x="375" y="258">.zip original,</text><text x="375" y="280">sem alteração</text>
+<text x="610" y="258">Parquet, tudo texto</text><text x="610" y="280">participantes</text><text x="610" y="300">resultados</text><text x="610" y="320">itens_prova</text>
+<text x="845" y="258">Parquet, com tipos,</text><text x="845" y="280">sem duplicatas,</text><text x="845" y="300">partição por UF</text>
+<text x="1085" y="258">Parquet agregado</text><text x="1085" y="280">desempenho_uf_rede</text><text x="1085" y="300">ausencia_uf_dia</text><text x="1085" y="320">desempenho_municipio</text>
+<text x="1375" y="258">SQL no DuckDB</text><text x="1375" y="280">respostas das</text><text x="1375" y="300">3 perguntas</text></g>
+<g stroke="#374151" stroke-width="2.5" marker-end="url(#a)"><path d="M202 265H286"/><path d="M462 265H521"/><path d="M697 265H756"/><path d="M932 265H991"/><path d="M1177 265H1286"/></g>
+<g font-size="15" text-anchor="middle" font-weight="600"><text x="244" y="430">ingest_enem.py</text><text x="492" y="430">bronze.py</text><text x="727" y="430">silver.py</text><text x="962" y="430">gold.py</text><text x="1240" y="430">executar.py</text></g>
+<g font-size="14" text-anchor="middle" fill="#475569"><text x="244" y="451">requests, boto3</text><text x="492" y="451">PyArrow, boto3</text><text x="727" y="451">DuckDB</text><text x="962" y="451">DuckDB</text><text x="1240" y="451">DuckDB</text></g>
+<g stroke="#374151" stroke-width="1" stroke-dasharray="3 3"><path d="M244 412V272"/><path d="M492 412V272"/><path d="M727 412V272"/><path d="M962 412V272"/><path d="M1240 412V272"/></g>
+<g stroke="#7c3aed" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#b)"><path d="M244 462V546"/><path d="M492 462V546"/><path d="M727 462V546"/><path d="M962 462V546"/></g>
+<rect x="180" y="550" width="850" height="110" rx="8" fill="#f3e8ff" stroke="#7c3aed" stroke-width="2"/>
+<text x="605" y="583" font-size="20" font-weight="600" text-anchor="middle">Metadados: controle_cargas (DuckDB)</text>
+<text x="605" y="611" font-size="15" text-anchor="middle">uma linha por carga: fonte, arquivo, hash, camada, início e fim, linhas, status, mensagem</text>
+<text x="605" y="636" font-size="15" text-anchor="middle">cada script também consulta aqui qual é a última carga boa da camada anterior</text>
+<rect x="1075" y="550" width="385" height="110" rx="8" fill="#f3e8ff" stroke="#7c3aed" stroke-width="2"/>
+<text x="1267" y="583" font-size="20" font-weight="600" text-anchor="middle">Descrição dos dados</text>
+<text x="1267" y="611" font-size="15" text-anchor="middle">docs/dicionario_gold.md e silver_schema.py</text>
+<text x="1267" y="636" font-size="15" text-anchor="middle">esquema e estatísticas dentro do Parquet</text>
+<path d="M40 695H90" stroke="#374151" stroke-width="2.5" marker-end="url(#a)"/><text x="102" y="700" font-size="14">dados</text>
+<path d="M170 695H220" stroke="#7c3aed" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#b)"/><text x="232" y="700" font-size="14">metadados</text>
+</svg>

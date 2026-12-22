@@ -4,7 +4,7 @@ Data lake minimalista construído para o projeto final do Grupo de Estudos de Da
 Lakes. Ingere os microdados do ENEM publicados pelo INEP, organiza os dados em
 camadas (medallion) e responde perguntas por SQL sobre a camada pronta.
 
-**Estado atual:** raw, bronze e silver concluídos; gold em desenvolvimento.
+**Estado atual:** raw, bronze, silver e gold concluídos, com as perguntas respondidas.
 
 ---
 
@@ -27,11 +27,34 @@ Observações sobre o arquivo, confirmadas na primeira leitura:
 
 ## Perguntas que queremos responder
 
-> TODO — definir com o trio. Elas determinam o grão da tabela gold.
+1. Qual é a diferença de nota média entre alunos de escola pública e privada em
+   cada UF?
+2. Qual é a taxa de ausência em cada dia de prova, por UF e por região?
+3. Quais são os 10 municípios com a maior nota média, considerando só os
+   participantes válidos?
 
-1.
-2.
-3.
+### Respostas (ENEM 2024)
+
+1. A escola privada tem média maior em todas as UFs. No país são 614,1 pontos na
+   privada e 510,8 na pública, diferença de 103,3. A maior diferença é no
+   Tocantins (126,7) e a menor em Rondônia (78,4).
+2. Faltaram 26,8% no primeiro dia e 30,6% no segundo. O segundo dia tem mais
+   ausência em todas as UFs. O Rio Grande do Sul tem a maior taxa (43,7% e 48,7%)
+   e o Ceará a menor (21,5% e 24,3%).
+3. Veranópolis (RS) com 598,7, Valinhos (SP) com 597,4 e Itaúna (MG) com 595,5
+   são os três primeiros. A lista completa sai na consulta 04.
+
+### Cuidados ao ler as respostas
+
+- **Válido** é quem fez as quatro provas objetivas e tem nota de redação: 2.990.093
+  dos 4.332.944 inscritos. Redação zerada entra como zero.
+- **Nota geral** é a média simples das cinco notas, uma escolha nossa.
+- Na pergunta 1 só entra quem tem escola informada, 1.565.797 inscritos. São
+  prováveis concluintes do ensino médio em 2024. Quem já se formou fica de fora.
+- Na pergunta 3 o município é o de aplicação da prova, que pode não ser onde a
+  pessoa mora. Exigimos pelo menos 100 válidos, o que tira 22 dos 1.753 municípios.
+  Com um corte de 500, Veranópolis e Arroio do Meio saem da lista.
+- São diferenças de média. Os dados não dizem a causa delas.
 
 ---
 
@@ -52,6 +75,8 @@ tabular, e nele só acrescentamos `_arquivo_origem`, `_dt_carga` e `_id_carga`.
 
 Cada camada é um bucket próprio, o que deixa explícito que elas têm ciclos de
 vida e permissões diferentes.
+
+![Diagrama do data lake](docs/diagrama.png)
 
 ### Ferramentas e por que escolhemos cada uma
 
@@ -186,7 +211,33 @@ GROUP BY 1
 ORDER BY 2 DESC;
 ```
 
-### 7. Conferir o que foi registrado
+### 7. Gerar a gold
+
+```bash
+python3 transformations/gold.py --edicao 2024
+```
+
+Lê `silver/resultados` e grava três tabelas no bucket `gold`:
+`desempenho_uf_rede`, `ausencia_uf_dia` e `desempenho_municipio`. Antes de gravar,
+confere se o grão não se repete e se o total de inscritos bate com a silver. Se não
+bater, a carga fica como `ERRO` e a tabela anterior não é apagada. Também responde
+"nada a fazer" quando não há silver nova e aceita `--force`.
+
+### 8. Responder às perguntas
+
+```bash
+python3 consultas/executar.py        # todas
+python3 consultas/executar.py 04     # só a consulta 04
+```
+
+| Arquivo | Pergunta |
+|---|---|
+| `01_publica_x_privada.sql` | 1 |
+| `02_ausencia_por_uf.sql` | 2, por UF |
+| `03_ausencia_por_regiao.sql` | 2, por região |
+| `04_top10_municipios.sql` | 3 |
+
+### 9. Conferir o que foi registrado
 
 ```bash
 python3 -c "import duckdb; duckdb.connect('metadados/controle.duckdb').sql('SELECT id_carga, edicao, camada, arquivo, status, linhas, dt_inicio FROM controle_cargas ORDER BY id_carga').show()"
@@ -194,7 +245,7 @@ python3 -c "import duckdb; duckdb.connect('metadados/controle.duckdb').sql('SELE
 
 Rodar o passo 4 duas vezes seguidas deve registrar `DUPLICADA` na segunda: a
 ingestão é idempotente, comparando o SHA-256 do arquivo. Rodar de novo os passos
-5 e 6 sem `--force` responde "nada a fazer" e não grava nada.
+5, 6 e 7 sem `--force` responde "nada a fazer" e não grava nada.
 
 ---
 
@@ -272,15 +323,15 @@ Colunas da tabela:
 | `fonte` | origem do dado |
 | `edicao` | ano da edição do ENEM |
 | `camada` | `raw`, `bronze`, `silver` ou `gold` |
-| `url_origem` | de onde veio o dado: a URL do INEP no raw, o objeto da camada anterior no bronze e na silver |
-| `arquivo` | nome do arquivo na fonte (o zip no raw, o CSV no bronze e na silver) |
+| `url_origem` | de onde veio o dado: a URL do INEP no raw, o objeto da camada anterior nas outras |
+| `arquivo` | nome do arquivo na fonte (o zip no raw, o CSV no bronze e na silver); na gold, o nome da tabela |
 | `objeto_destino` | caminho do objeto no lake (`s3://...`) |
 | `hash_sha256` | impressão digital do zip de origem, usada para idempotência |
 | `bytes` | tamanho do arquivo |
-| `linhas` | número de linhas; `NULL` no raw, preenchido no bronze e na silver |
+| `linhas` | número de linhas; `NULL` no raw, preenchido nas outras camadas |
 | `dt_inicio` / `dt_fim` | início e fim da carga |
 | `status` | `EM_ANDAMENTO`, `SUCESSO`, `ERRO`, `DUPLICADA` ou `SUBSTITUIDA` |
-| `mensagem` | detalhe do erro ou da duplicidade; na silver, a carga bronze de origem, as duplicatas removidas e as falhas de conversão |
+| `mensagem` | detalhe do erro ou da duplicidade; na silver, a carga bronze de origem, as duplicatas removidas e as falhas de conversão; na gold, a carga silver de origem |
 
 A linha é aberta como `EM_ANDAMENTO` **antes** do trabalho começar e fechada no
 fim. Uma carga interrompida deixa a linha aberta, denunciando a falha — se só
@@ -289,7 +340,7 @@ gravássemos no sucesso, execuções quebradas seriam invisíveis.
 No `raw`, `linhas` fica `NULL` de propósito: contar exigiria descompactar o
 arquivo, o que contraria "primeiro guarda como veio".
 
-`SUBSTITUIDA` aparece nas camadas derivadas (bronze e silver): quando uma carga
+`SUBSTITUIDA` aparece nas camadas derivadas (bronze, silver e gold): quando uma carga
 é refeita com `--force`, os arquivos da carga anterior são apagados e a linha
 antiga passa de `SUCESSO` para `SUBSTITUIDA`, com o número da carga nova na
 `mensagem`. Assim a tabela nunca aponta como válido um objeto que não existe
@@ -301,11 +352,14 @@ Cada objeto do raw leva anexados `fonte`, `edicao`, `url-origem`, `sha256` e
 `id-carga`; cada Parquet do bronze leva `id-carga`, `origem`, `arquivo-origem` e
 `sha256-origem`. Assim a procedência viaja junto com o dado, independente da
 tabela de controle. Na silver, a procedência fica nas próprias linhas
-(`_id_carga_bronze`, `_id_carga`, `_dt_carga`).
+(`_id_carga_bronze`, `_id_carga`, `_dt_carga`), e na gold também
+(`_id_carga_silver`, `_id_carga`, `_dt_carga`).
 
 ### Dicionário de dados
 
-> TODO — descrever as tabelas da camada gold e o significado de cada coluna.
+As tabelas da gold, o que cada linha representa e o significado de cada coluna
+estão em [docs/dicionario_gold.md](docs/dicionario_gold.md). Os nomes e tipos da
+silver estão em `transformations/silver_schema.py`.
 
 ---
 
@@ -320,13 +374,17 @@ datalake-enem/
 ├── transformations/
 │   ├── bronze.py            # raw -> bronze (CSV -> Parquet) + registro da carga
 │   ├── silver.py            # bronze -> silver (tipos, nomes, deduplicação)
-│   └── silver_schema.py     # mapeamento coluna original -> nome -> tipo
+│   ├── silver_schema.py     # mapeamento coluna original -> nome -> tipo
+│   └── gold.py              # silver -> gold (uma tabela por pergunta)
 ├── metadados/
 │   └── controle.duckdb      # tabela de controle (não versionado)
-├── consultas/               # SQL que responde às perguntas (a criar)
+├── consultas/
+│   ├── *.sql                # SQL que responde às perguntas
+│   └── executar.py          # roda as consultas e mostra as respostas
 ├── docs/
 │   ├── controle_cargas.csv  # retrato exportado da tabela de controle
-│   └── diagrama.png         # diagrama do data lake (a criar)
+│   ├── diagrama.png         # diagrama do data lake (fonte em diagrama.svg)
+│   └── dicionario_gold.md   # descrição das tabelas da gold
 ├── tmp/                     # downloads (não versionado)
 └── readme.md
 ```
@@ -337,7 +395,7 @@ reconstruível a partir do código. A única exceção ao `*.csv` do `.gitignore
 
 ## Variáveis de ambiente
 
-Os valores padrão dos scripts (ingestão, bronze e silver) já batem com o
+Os valores padrão dos scripts já batem com o
 `docker-compose.yml`. Só exporte se tiver mudado algo:
 
 ```bash
@@ -349,13 +407,8 @@ export S3_REGION=us-east-1
 
 No PowerShell: `$env:S3_ENDPOINT = "http://localhost:9000"` (e assim por diante).
 
-## O que falta
+## Participantes
 
-- [ ] Definir as três perguntas
-- [x] Transformação bronze (CSV → Parquet, com colunas de rastreabilidade)
-- [x] Bronze também dos arquivos de participantes e itens da prova
-- [x] Transformação silver (tipos, nomes, deduplicação)
-- [ ] Transformação gold (tabelas que respondem às perguntas)
-- [ ] Consultas SQL
-- [ ] Diagrama do data lake
-- [ ] Dicionário de dados da camada gold
+- Andrey Ferreira
+- Gabriel Calixto
+- Marco Albuquerque
